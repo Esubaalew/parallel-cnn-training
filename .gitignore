@@ -1,0 +1,28 @@
+# Build artifacts
+build/
+*.o
+*.a
+
+# LaTeX temporary files
+*.aux
+*.log
+*.out
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+*.toc
+*.bbl
+*.blg
+
+# IDE files
+.clangd
+compile_commands.json
+.vscode/
+.idea/
+
+# Assignment PDF (don't commit the assignment itself)
+*Assignment*.pdf
+*assignment*.pdf
+
+# OS files
+.DS_Store

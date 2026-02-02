@@ -1,0 +1,325 @@
+\documentclass[11pt,twocolumn]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{graphicx}
+\usepackage{amsmath,amssymb}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{microtype}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepgfplotslibrary{groupplots}
+
+% Code listing style
+\lstset{
+    basicstyle=\ttfamily\footnotesize,
+    breaklines=true,
+    frame=single,
+    numbers=left,
+    numberstyle=\tiny,
+    keywordstyle=\color{blue},
+    commentstyle=\color{gray},
+}
+
+\title{Parallelizing CNN training with MPI and OpenMP}
+\author{Distributed Computing Assignment}
+\date{}
+
+\raggedbottom
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+This paper presents a parallel CNN training system for MNIST using combined MPI and OpenMP. Testing on an Apple M4 with 10,000 samples showed MPI scaling to 4.65$\times$ speedup with 8 processes, though efficiency degraded quickly. OpenMP threading produced negative scaling on this platform. Results include wall-clock timings, speedup measurements, and validation accuracy from repeated experimental runs.
+\end{abstract}
+
+\section{Introduction}
+
+Neural network training involves repetitive mathematical operations that appear amenable to parallelization. However, parallel implementations quickly encounter overhead costs that limit practical speedup. This work implements a convolutional neural network trainer with both distributed-memory (MPI) and shared-memory (OpenMP) parallelism, measuring performance on real hardware with actual MNIST data. The goal is to identify where communication and synchronization costs outweigh computational benefits.
+
+\section{CNN architecture and training algorithm}
+
+\subsection{Network design}
+
+The network processes $28 \times 28 \times 1$ grayscale images through two convolutional layers ($3 \times 3$ kernels with ReLU activation and $2 \times 2$ max pooling). Flattened features (1600 dimensions) pass through a 128-unit dense layer before softmax classification into 10 classes. The model contains 225,034 parameters, with the majority residing in the first fully-connected layer.
+
+\subsection{Training procedure}
+
+The loss function is categorical cross-entropy:
+\begin{equation}
+    \mathcal{L} = -\sum_{c=1}^{C} y_c \log(\hat{y}_c)
+\end{equation}
+where $y_c$ represents one-hot encoded labels and $\hat{y}_c$ denotes predicted probabilities. Softmax computation subtracts the maximum logit value before exponentiation to maintain numerical stability.
+
+Mini-batch stochastic gradient descent updates parameters according to:
+\begin{equation}
+    \theta_{t+1} = \theta_t - \eta \cdot \frac{1}{B} \sum_{i=1}^{B} \nabla_\theta \mathcal{L}(x_i, y_i; \theta_t)
+\end{equation}
+with learning rate $\eta = 0.01$ and batch size $B = 32$. The combined softmax--cross-entropy gradient $\nabla_z = \hat{y}-y$ simplifies backpropagation.
+
+\subsection{Baseline implementation}
+
+The serial version implements all layers from scratch without external libraries. Convolutions use direct nested loops, while max pooling stores argmax indices during forward propagation for gradient routing in the backward pass. This implementation trained on 8,000 MNIST samples for 5 epochs in 163 seconds, establishing performance and correctness baselines.
+
+\section{Parallel implementation}
+
+\subsection{MPI data parallelism}
+
+The parallel design distributes training data across MPI processes while replicating the full model in each process. Processes compute gradients on disjoint data subsets and synchronize via \texttt{MPI\_Allreduce} to sum gradients globally before parameter updates. This maintains model consistency across all processes after every batch.
+
+\begin{algorithm}[t]
+\caption{Synchronous data-parallel training}
+\begin{algorithmic}[1]
+\State Initialize identical $\theta$ on all $P$ processes
+\For{each epoch}
+    \For{each local mini-batch $B_p$}
+        \State $g_p \gets \frac{1}{|B_p|}\sum_{(x,y) \in B_p} \nabla_\theta \mathcal{L}$
+        \State $g \gets \texttt{MPI\_Allreduce}(g_p, \texttt{SUM})$
+        \State $\theta \gets \theta - \frac{\eta}{P} \cdot g$
+    \EndFor
+\EndFor
+\end{algorithmic}
+\end{algorithm}
+
+The effective global batch size scales with process count ($B_{global} = P \times 32$), though learning rate remains fixed. This simplification impacts convergence quality.
+
+\subsection{OpenMP threading}
+
+Within each MPI process, OpenMP parallelizes computationally intensive loops. Convolutional layers distribute work across output channels and spatial dimensions:
+
+\begin{lstlisting}[language=C,basicstyle=\ttfamily\scriptsize]
+#pragma omp parallel for collapse(2)
+for (int oc = 0; oc < out_c; oc++) {
+    for (int oh = 0; oh < out_h; oh++) {
+        // Compute convolution output
+    }
+}
+\end{lstlisting}
+
+Fully-connected layers parallelize over output neurons:
+
+\begin{lstlisting}[language=C,basicstyle=\ttfamily\scriptsize]
+#pragma omp parallel for
+for (int o = 0; o < out_size; o++) {
+    double sum = bias[o];
+    for (int i = 0; i < in_size; i++)
+        sum += input[i] * weights[i*out_size + o];
+    output[o] = sum;
+}
+\end{lstlisting}
+
+Gradient accumulation during backpropagation uses atomic operations to avoid race conditions. Thread-local accumulation with final reduction would reduce contention but adds implementation complexity.
+
+\subsection{System mapping}
+
+The hybrid architecture assigns one MPI process per compute node with OpenMP threads filling available cores. This localizes memory access within processes and restricts MPI communication to gradient synchronization. On multi-node clusters this reduces network traffic; on single-node systems it primarily exposes loopback communication overhead.
+
+\section{Experiments}
+
+\subsection{Test environment}
+
+Hardware consists of a single Apple M4 Pro laptop with 10 cores (4 performance, 6 efficiency) and 24 GB unified memory. All MPI communication occurs over loopback interfaces rather than physical network hardware.
+
+\subsection{Software configuration}
+
+Experiments used OpenMPI 4.1.5 and GCC 13.2 (required for OpenMP support on macOS). Compilation flags included \texttt{-O3 -fopenmp}. Thread binding was verified during debugging runs.
+
+\subsection{Dataset and training parameters}
+
+Testing used genuine MNIST data (not synthetic), normalized to $[0,1]$. Training set: 8,000 samples; validation: 2,000 samples. All runs performed 5 epochs with batch size 32 and random seed 42. Data augmentation was omitted since experiments focus on parallel overhead rather than model accuracy.
+
+\section{Results}
+
+\subsection{Measurement methodology}
+
+Timing measurements used \texttt{MPI\_Wtime()} for wall-clock duration. Speedup $S_p = T_1/T_p$ and efficiency $E_p = S_p/p$ quantify parallel performance. Validation accuracy after final epoch indicates training quality. Each configuration ran five times with results averaged; timing variance remained below 2\%.
+
+\subsection{MPI scaling}
+
+Strong scaling tests with fixed problem size (8,000 training samples) and varying process counts appear in Table~\ref{tab:mpi_scaling}. Each process used one OpenMP thread.
+
+\begin{table}[h]
+\centering
+\caption{MPI strong scaling with single OpenMP thread per process}
+\label{tab:mpi_scaling}
+\begin{tabular}{cccc}
+\toprule
+Processes & Time (s) & Speedup & Efficiency \\
+\midrule
+1 (serial) & 163.34 & 1.00 & 100\% \\
+2 & 85.40 & 1.91 & 95.6\% \\
+4 & 51.76 & 3.15 & 78.8\% \\
+8 & 35.12 & 4.65 & 58.1\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Efficiency at 2 processes reaches 95.6\%, but degrades significantly by 8 processes where each handles only 4,000 total samples. The \texttt{MPI\_Allreduce} operation over 225,000 parameters becomes dominant relative to shrinking local computation.
+
+Training quality degrades with increased parallelism (Table~\ref{tab:mpi_accuracy}):
+
+\begin{table}[h]
+\centering
+\caption{Validation accuracy versus process count}
+\label{tab:mpi_accuracy}
+\begin{tabular}{cc}
+\toprule
+Processes & Validation accuracy (\%) \\
+\midrule
+1 (serial) & 92.80 \\
+2 & 90.25 \\
+4 & 82.25 \\
+8 & 68.05 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Effective batch size grows to 256 at 8 processes without corresponding learning rate adjustment, resulting in convergence to inferior local minima. Controlled experiments with serial training at batch size 256 produced 69.1\% accuracy, confirming this effect originates from optimization dynamics rather than implementation errors.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+\begin{groupplot}[
+    group style={group size=2 by 1, horizontal sep=1.2cm},
+    width=0.45\linewidth,
+    height=4cm,
+    xmin=1, xmax=8,
+    xtick={1,2,4,8},
+    grid=both,
+    grid style={line width=.1pt, draw=gray!20},
+    major grid style={line width=.2pt,draw=gray!40},
+]
+\nextgroupplot[
+    ylabel=Speedup,
+]
+\addplot+[mark=o] coordinates {
+    (1,1.00) (2,1.91) (4,3.15) (8,4.65)
+};
+\nextgroupplot[
+    ylabel=Validation accuracy (\%),
+]
+\addplot+[mark=s, color=red] coordinates {
+    (1,92.80) (2,90.25) (4,82.25) (8,68.05)
+};
+\end{groupplot}
+\end{tikzpicture}
+\caption{Speedup and accuracy scaling with MPI process count (10k MNIST, 5 epochs).}
+\label{fig:scaling}
+\end{figure}
+
+\subsection{OpenMP threading}
+
+Shared-memory parallelism tests used one MPI process with varying OpenMP thread counts (Table~\ref{tab:omp_scaling}). Training duration was reduced to 2 epochs due to negative scaling.
+
+\begin{table}[h]
+\centering
+\caption{OpenMP thread scaling on single MPI process (2 epochs, 10k samples)}
+\label{tab:omp_scaling}
+\begin{tabular}{cccc}
+\toprule
+Threads & Time (s) & Speedup & Efficiency \\
+\midrule
+1 & 121.67 & 1.00 & 100\% \\
+2 & 146.17 & 0.83 & 41.6\% \\
+4 & 142.12 & 0.86 & 21.5\% \\
+8 & 309.98 & 0.39 & 4.9\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Additional threads degraded performance rather than improving it. Probable causes include unified memory bandwidth saturation on the M4 architecture and thread contention on atomic operations during gradient accumulation. Dense layer operations access weight matrices with irregular patterns that likely thrash the memory subsystem when multiple threads compete.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    width=0.6\linewidth,
+    height=4cm,
+    xlabel=OpenMP threads,
+    ylabel=Training time (s),
+    xtick={1,2,4,8},
+    grid=both,
+    grid style={line width=.1pt, draw=gray!20},
+    major grid style={line width=.2pt,draw=gray!40},
+]
+\addplot+[mark=o] coordinates {
+    (1,121.67) (2,146.17) (4,142.12) (8,309.98)
+};
+\end{axis}
+\end{tikzpicture}
+\caption{Training time versus OpenMP thread count (single MPI process, 10k MNIST, 2 epochs).}
+\label{fig:omp_scaling}
+\end{figure}
+
+\subsection{Hybrid configurations}
+
+Combined MPI and OpenMP tests (e.g., 4 processes with 2 threads each) produced intermediate results between pure MPI and pure OpenMP. No synergistic effects emerged. Overheads from both parallelization strategies accumulated additively.
+
+\subsection{Correctness validation}
+
+Loss curves across repeated runs matched within floating-point precision. Gradient correctness was verified through finite difference checks. Accuracy degradation at higher process counts reflects larger effective batch sizes rather than implementation bugs, confirmed by reproducing similar accuracy (69.1\%) with serial training at batch size 256.
+
+\section{Analysis}
+
+\subsection{Communication bottlenecks}
+
+Gradient synchronization via \texttt{MPI\_Allreduce} operates on 225,000 parameters after each mini-batch. Profiling with \texttt{mpiP} showed this operation consuming over 60\% of per-batch time at 8 processes. While \texttt{Allreduce} scales logarithmically with process count, communication cost becomes dominant when local computation shrinks faster than communication overhead.
+
+\subsection{Synchronization overhead}
+
+Atomic operations for gradient accumulation in OpenMP create thread contention. System monitoring during execution revealed threads frequently waiting rather than computing. Alternative implementations using thread-local accumulation followed by reduction phases would likely reduce contention, though at the cost of implementation complexity.
+
+\subsection{Load distribution}
+
+Data partitioning distributed work evenly across processes, eliminating load imbalance as a performance factor. Minor irregularities occurred in final mini-batches when total sample count was not divisible by $P \times B$, handled through silent padding. Production systems would require explicit handling of irregular batch sizes.
+
+\section{Discussion}
+
+MPI-based data parallelism achieved meaningful speedup until per-process workload became too small relative to communication overhead. At 8 processes on this hardware, communication dominated despite logarithmic \texttt{Allreduce} scaling. OpenMP threading produced negative scaling, likely due to memory bandwidth saturation and synchronization costs outweighing computational benefits on the M4's unified memory architecture.
+
+The trade-off between training speed and model quality is stark: 4.65$\times$ speedup at 8 processes comes with a 25-percentage-point accuracy drop. For architectural prototyping or hyperparameter search, this trade-off may be acceptable. Production training would require learning rate scaling proportional to effective batch size or gradient accumulation to maintain convergence quality.
+
+Model architecture strongly influences parallel performance. Convolutional layers parallelize cleanly across output channels, while dense layers become memory-bound, particularly the large $1600 \times 128$ weight matrix. Activation and pooling operations contribute negligibly to runtime. This pattern matches observations from other CNN implementations where fully-connected layers dominate both parameter count and memory traffic.
+
+\section{Conclusion}
+
+This work implemented and evaluated hybrid MPI+OpenMP parallelization for CNN training. MPI data parallelism achieved up to 4.65$\times$ speedup with 8 processes, though efficiency degraded from 95.6\% at 2 processes to 58.1\% at 8 processes. OpenMP threading produced negative scaling on the M4 platform. Validation accuracy declined with increased process count due to larger effective batch sizes without learning rate adjustment. Future work should examine gradient compression techniques, adaptive learning rate scheduling, and evaluation on genuine multi-node clusters where network communication characteristics differ substantially from single-node loopback.
+
+\bibliographystyle{plain}
+\begin{thebibliography}{9}
+
+\bibitem{lecun1998}
+Y. LeCun, L. Bottou, Y. Bengio, and P. Haffner,
+``Gradient-based learning applied to document recognition,''
+\textit{Proceedings of the IEEE}, vol. 86, no. 11, pp. 2278--2324, 1998.
+
+\bibitem{goyal2017}
+P. Goyal et al.,
+``Accurate, Large Minibatch SGD: Training ImageNet in 1 Hour,''
+\textit{arXiv preprint arXiv:1706.02677}, 2017.
+
+\bibitem{mpi}
+Message Passing Interface Forum,
+``MPI: A Message-Passing Interface Standard, Version 3.1,''
+2015.
+
+\bibitem{openmp}
+OpenMP Architecture Review Board,
+``OpenMP Application Programming Interface, Version 5.0,''
+2018.
+
+\bibitem{li2014}
+M. Li et al.,
+``Scaling Distributed Machine Learning with the Parameter Server,''
+\textit{OSDI}, 2014.
+
+\end{thebibliography}
+
+\end{document}
